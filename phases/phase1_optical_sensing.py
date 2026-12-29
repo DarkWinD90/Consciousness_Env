@@ -79,8 +79,12 @@ class OpticalSensingSystem:
         self.history = HistoryTracker(fields=[
             'light', 'temp', 'voltage', 'adc_values',
             'external_light', 'external_temp', 'light_voltages',
-            'temp_voltages', 'adc_pairs'
+            'temp_voltages', 'adc_pairs', 'captured_light', 'reported_temp',
+            'input_unchanged', 'config_unchanged', 'sample_id'
         ])
+        self._expected_samples = 0
+        self._reference_config = ()
+        self._intended_samples = []
 
     def sense_light(self, bundle_idx: int, external_light: float) -> float:
         """
@@ -188,6 +192,12 @@ class OpticalSensingSystem:
             'adc_values': adc_values
         }
 
+    def _bundle_config(self):
+        """Return a snapshot of the configured model parameters (not readings)."""
+        return tuple((b.bundle_id, b.num_strands, b.photodiode_count,
+                      b.thermistor_count, b.adc_resolution, tuple(b.voltage_range))
+                     for b in self.bundles)
+
     def run_test_sequence(self, num_steps: int = 100, seed: int = 42) -> bool:
         """
         Run a test sequence to validate the optical sensing system.
@@ -200,21 +210,39 @@ class OpticalSensingSystem:
         if num_steps < 1 or self.num_bundles < 1:
             raise ValueError("Phase 1 requires at least one step and bundle")
         self.history.clear()
+        # Seven rotating calibration rows plus three fixed-input repeats.
+        self._expected_samples = num_steps + 10
+        self._reference_config = self._bundle_config()
+        self._intended_samples = []
         rng = np.random.default_rng(seed)
         print(f"Running Phase 1 simulation test sequence (seed={seed})...")
 
         def record_sample(light_pattern, temp_pattern):
+            # Freeze the intended stimuli before calling the implementation.
+            # Passing the original arrays to the model lets us also detect any
+            # unexpected in-place mutation rather than silently accepting it.
+            intended_light = np.array(light_pattern, copy=True)
+            intended_temp = np.array(temp_pattern, copy=True)
+            # Keep a separate ordered stimulus ledger, outside HistoryTracker.
+            sample_id = len(self._intended_samples)
+            self._intended_samples.append((intended_light.copy(), intended_temp.copy()))
             readings = self.sample_all_bundles(light_pattern, temp_pattern)
             self.history.record(
                 light=np.mean([b.light_intensity for b in self.bundles]),
                 temp=np.mean([b.temperature for b in self.bundles]),
                 voltage=np.mean(readings['light_voltages']),
                 adc_values=np.mean([adc[0] for adc in readings['adc_values']]),
-                external_light=np.array(light_pattern, copy=True),
-                external_temp=np.array(temp_pattern, copy=True),
+                external_light=intended_light,
+                external_temp=intended_temp,
                 light_voltages=np.array(readings['light_voltages'], copy=True),
                 temp_voltages=np.array(readings['temp_voltages'], copy=True),
                 adc_pairs=np.array(readings['adc_values'], copy=True),
+                captured_light=np.array([b.light_intensity for b in self.bundles]),
+                reported_temp=np.array([b.temperature for b in self.bundles]),
+                input_unchanged=(np.array_equal(light_pattern, intended_light)
+                                 and np.array_equal(temp_pattern, intended_temp)),
+                config_unchanged=(self._bundle_config() == self._reference_config),
+                sample_id=sample_id,
             )
 
         # Rotate independently chosen calibration inputs across bundles.
@@ -245,14 +273,25 @@ class OpticalSensingSystem:
         n = len(self.history)
         shape = (n, self.num_bundles)
         fields = ('external_light', 'external_temp', 'light_voltages',
-                  'temp_voltages', 'adc_pairs')
+                  'temp_voltages', 'adc_pairs', 'captured_light', 'reported_temp')
         try:
-            light, temp, lv, tv, adc = (
+            light, temp, lv, tv, adc, captured, reported = (
                 np.asarray(self.history.get(name), dtype=float) for name in fields
             )
-            valid = (n >= 11 and all(a.shape == shape for a in (light, temp, lv, tv))
+            inputs_ok = np.asarray(self.history.get('input_unchanged'), dtype=bool)
+            config_ok = np.asarray(self.history.get('config_unchanged'), dtype=bool)
+            sample_ids = np.asarray(self.history.get('sample_id'))
+            summaries = tuple(np.asarray(self.history.get(name), dtype=float)
+                              for name in ('light', 'temp', 'voltage', 'adc_values'))
+            valid = (n == self._expected_samples == len(self._intended_samples) and n >= 11
+                     and len(self._reference_config) == self.num_bundles
+                     and all(len(self.history.get(field)) == n for field in self.history.fields)
+                     and all(a.shape == shape for a in (light, temp, lv, tv, captured, reported))
                      and adc.shape == (*shape, 2)
-                     and all(np.isfinite(a).all() for a in (light, temp, lv, tv, adc)))
+                     and inputs_ok.shape == config_ok.shape == sample_ids.shape == (n,)
+                     and all(a.shape == (n,) and np.isfinite(a).all() for a in summaries)
+                     and all(np.isfinite(a).all() for a in
+                             (light, temp, lv, tv, adc, captured, reported)))
         except (ValueError, TypeError):
             valid = False
 
@@ -265,9 +304,13 @@ class OpticalSensingSystem:
         # or calls to the implementations under test. Captured light is
         # incident light * diode count / strand count; 1000 captured lux -> 5V.
         # Temperature is 2.5V at 20C with 0.05V/C slope, clipped at 0 and 5V.
-        ratio = np.array([b.photodiode_count / b.num_strands for b in self.bundles])
-        expected_light = np.clip(light * ratio * 0.005, 0.0, 5.0)
-        expected_temp = np.clip(1.5 + 0.05 * temp, 0.0, 5.0)
+        ratio = np.array([diodes / strands for _, strands, diodes, *_ in self._reference_config])
+        expected_input_light, expected_input_temp = (
+            np.stack(channel) for channel in zip(*self._intended_samples)
+        )
+        expected_capture = expected_input_light * ratio
+        expected_light = np.clip(expected_capture * 0.005, 0.0, 5.0)
+        expected_temp = np.clip(1.5 + 0.05 * expected_input_temp, 0.0, 5.0)
 
         actual_volts = np.stack((lv, tv), axis=-1)
         expected_volts = np.stack((expected_light, expected_temp), axis=-1)
@@ -276,6 +319,18 @@ class OpticalSensingSystem:
         # at exact bin boundaries; it does not permit wrong gain or offsets.
         expected_adc = np.floor(expected_volts * 4095 / 5.0)
         checks = {
+            'Sample sequence complete and ordered': np.array_equal(sample_ids, np.arange(n)),
+            'Recorded stimuli match independent ledger': np.array_equal(light, expected_input_light)
+                and np.array_equal(temp, expected_input_temp),
+            'Plot summaries match recorded channels': all(
+                np.allclose(summary, np.mean(channel, axis=1), rtol=0, atol=1e-9)
+                for summary, channel in zip(summaries, (captured, reported, lv, adc[:, :, 0]))
+            ),
+            'Requested stimuli unchanged': np.all(inputs_ok),
+            'Bundle configuration unchanged': np.all(config_ok)
+                and self._bundle_config() == self._reference_config,
+            'Captured light state (all bundles)': np.allclose(captured, expected_capture, rtol=0, atol=1e-9),
+            'Temperature state (all bundles)': np.allclose(reported, expected_input_temp, rtol=0, atol=1e-9),
             'Light voltage (all bundles)': np.allclose(lv, expected_light, rtol=0, atol=1e-9),
             'Temperature voltage (all bundles)': np.allclose(tv, expected_temp, rtol=0, atol=1e-9),
             'Voltage bounds': np.all((actual_volts >= 0) & (actual_volts <= 5)),
