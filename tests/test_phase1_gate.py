@@ -78,9 +78,78 @@ class Phase1GateTests(unittest.TestCase):
         def temp_offset(system):
             original = system.sense_temperature
             system.sense_temperature = lambda *args: original(*args) + .05
+        def mutated_stimuli(system):
+            original = system.sample_all_bundles
+            def mutate(light, temp):
+                light[:] = 0
+                temp[:] = 20
+                return original(light, temp)
+            system.sample_all_bundles = mutate
+        def corrupted_state(system):
+            original = system.sample_all_bundles
+            def corrupt(*args):
+                readings = original(*args)
+                for bundle in system.bundles:
+                    bundle.light_intensity = 0
+                    bundle.temperature = 0
+                return readings
+            system.sample_all_bundles = corrupt
+        def dropped_sample(system):
+            original = system.history.record
+            count = 0
+            def drop(**kwargs):
+                nonlocal count
+                count += 1
+                if count != 50:
+                    original(**kwargs)
+            system.history.record = drop
+        def changed_configuration(system):
+            original = system.sample_all_bundles
+            def change(*args):
+                for bundle in system.bundles:
+                    bundle.photodiode_count = 1
+                return original(*args)
+            system.sample_all_bundles = change
+        def duplicated_sample(system):
+            original = system.history.record
+            previous = None
+            count = 0
+            def duplicate(**kwargs):
+                nonlocal previous, count
+                count += 1
+                # Preserve the expected count, but replace sample 50 with 49.
+                original(**(previous if count == 50 else kwargs))
+                previous = kwargs
+            system.history.record = duplicate
+        def forged_logged_input(system):
+            original = system.history.record
+            count = 0
+            def forge(**kwargs):
+                nonlocal count
+                count += 1
+                # Preserve sequence IDs; replace sample 50 with fabricated,
+                # mutually consistent telemetry from different stimuli.
+                if count == 50:
+                    kwargs.update(external_light=np.zeros(system.num_bundles),
+                                  external_temp=np.full(system.num_bundles, 20.),
+                                  light_voltages=np.zeros(system.num_bundles),
+                                  temp_voltages=np.full(system.num_bundles, 2.5),
+                                  captured_light=np.zeros(system.num_bundles),
+                                  reported_temp=np.full(system.num_bundles, 20.),
+                                  adc_pairs=np.tile([0, 2047], (system.num_bundles, 1)))
+                original(**kwargs)
+            system.history.record = forge
+        def stale_plot_summary(system):
+            original = system.history.record
+            def corrupt(**kwargs):
+                kwargs['voltage'] = 0.0
+                original(**kwargs)
+            system.history.record = corrupt
         faults = [adc_zero, temp_zero, light_gain, light_zero, one_bundle,
                   adc_wrong_resolution, adc_channel_swap, temp_gain, adc_nonfinite,
-                  temp_offset]
+                  temp_offset, mutated_stimuli, corrupted_state, dropped_sample,
+                  changed_configuration, duplicated_sample, forged_logged_input,
+                  stale_plot_summary]
         for fault in faults:
             for seed in range(30):
                 with self.subTest(fault=fault.__name__, seed=seed):
