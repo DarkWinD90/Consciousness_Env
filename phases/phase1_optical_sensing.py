@@ -19,7 +19,11 @@ import matplotlib.pyplot as plt
 from dataclasses import dataclass
 from typing import List, Tuple
 import sys
-sys.path.insert(0, '/home/user/Consciousness_Env')
+from pathlib import Path
+
+# Support the CLI's direct-script entry point and installed package layouts.
+if __package__ in (None, ''):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import HistoryTracker
 
@@ -73,8 +77,14 @@ class OpticalSensingSystem:
 
         # Use shared HistoryTracker from core module
         self.history = HistoryTracker(fields=[
-            'light', 'temp', 'voltage', 'adc_values'
+            'light', 'temp', 'voltage', 'adc_values',
+            'external_light', 'external_temp', 'light_voltages',
+            'temp_voltages', 'adc_pairs', 'captured_light', 'reported_temp',
+            'input_unchanged', 'config_unchanged', 'sample_id'
         ])
+        self._expected_samples = 0
+        self._reference_config = ()
+        self._intended_samples = []
 
     def sense_light(self, bundle_idx: int, external_light: float) -> float:
         """
@@ -85,7 +95,7 @@ class OpticalSensingSystem:
 
         Args:
             bundle_idx: Index of the bundle to sense with
-            external_light: External light intensity (0-1000 lux)
+            external_light: Incident light intensity (lux; nominal test range 0-1000)
 
         Returns:
             Voltage output from photodiodes (0-5V)
@@ -99,7 +109,7 @@ class OpticalSensingSystem:
         # Sum across photodiodes (3 per bundle)
         total_light = light_per_strand * bundle.photodiode_count
 
-        # Convert to voltage (0-5V range, saturates at 1000 lux)
+        # Convert to voltage (0-5V range, saturates at 1000 lux of modeled captured light)
         voltage = np.clip(total_light / 1000 * 5.0, 0, 5.0)
 
         bundle.light_intensity = total_light
@@ -182,79 +192,160 @@ class OpticalSensingSystem:
             'adc_values': adc_values
         }
 
-    def run_test_sequence(self, num_steps: int = 100):
+    def _bundle_config(self):
+        """Return a snapshot of the configured model parameters (not readings)."""
+        return tuple((b.bundle_id, b.num_strands, b.photodiode_count,
+                      b.thermistor_count, b.adc_resolution, tuple(b.voltage_range))
+                     for b in self.bundles)
+
+    def run_test_sequence(self, num_steps: int = 100, seed: int = 42) -> bool:
         """
         Run a test sequence to validate the optical sensing system.
 
-        Success Criteria:
-        - Bundle reliably converts light intensity to proportional voltage
-        - Warmth from light is detected and quantified
-        - Signals are clean and ready for ADC sampling
+        This gate tests the deterministic simulation transfer functions, not
+        hardware accuracy, optical efficiency, thermodynamics or physical noise.
+        A PASS requires every channel of every bundle to match its expected
+        reading, including calibration boundaries and repeated fixed inputs.
         """
-        print("Running Phase 1 test sequence...")
-        print("(Using shared core.HistoryTracker)")
+        if num_steps < 1 or self.num_bundles < 1:
+            raise ValueError("Phase 1 requires at least one step and bundle")
+        self.history.clear()
+        # Seven rotating calibration rows plus three fixed-input repeats.
+        self._expected_samples = num_steps + 10
+        self._reference_config = self._bundle_config()
+        self._intended_samples = []
+        rng = np.random.default_rng(seed)
+        print(f"Running Phase 1 simulation test sequence (seed={seed})...")
 
-        for step in range(num_steps):
-            # Simulate varying light and temperature
-            t = step / 10.0
-
-            # Light pattern: sinusoidal with some variation across bundles
-            light_pattern = np.array([
-                500 + 300 * np.sin(t + i * 0.5) + 50 * np.random.randn()
-                for i in range(self.num_bundles)
-            ])
-            light_pattern = np.clip(light_pattern, 0, 1000)
-
-            # Temperature pattern: warmth from light
-            temp_pattern = np.array([
-                20.0 + light_pattern[i] / 500 + np.random.randn() * 0.5
-                for i in range(self.num_bundles)
-            ])
-
-            # Sample all bundles
+        def record_sample(light_pattern, temp_pattern):
+            # Freeze the intended stimuli before calling the implementation.
+            # Passing the original arrays to the model lets us also detect any
+            # unexpected in-place mutation rather than silently accepting it.
+            intended_light = np.array(light_pattern, copy=True)
+            intended_temp = np.array(temp_pattern, copy=True)
+            # Keep a separate ordered stimulus ledger, outside HistoryTracker.
+            sample_id = len(self._intended_samples)
+            self._intended_samples.append((intended_light.copy(), intended_temp.copy()))
             readings = self.sample_all_bundles(light_pattern, temp_pattern)
-
-            # Store history using shared HistoryTracker
-            avg_light = np.mean([b.light_intensity for b in self.bundles])
-            avg_temp = np.mean([b.temperature for b in self.bundles])
-            avg_voltage = np.mean(readings['light_voltages'])
-            avg_adc = np.mean([adc[0] for adc in readings['adc_values']])
-
             self.history.record(
-                light=avg_light,
-                temp=avg_temp,
-                voltage=avg_voltage,
-                adc_values=avg_adc
+                light=np.mean([b.light_intensity for b in self.bundles]),
+                temp=np.mean([b.temperature for b in self.bundles]),
+                voltage=np.mean(readings['light_voltages']),
+                adc_values=np.mean([adc[0] for adc in readings['adc_values']]),
+                external_light=intended_light,
+                external_temp=intended_temp,
+                light_voltages=np.array(readings['light_voltages'], copy=True),
+                temp_voltages=np.array(readings['temp_voltages'], copy=True),
+                adc_pairs=np.array(readings['adc_values'], copy=True),
+                captured_light=np.array([b.light_intensity for b in self.bundles]),
+                reported_temp=np.array([b.temperature for b in self.bundles]),
+                input_unchanged=(np.array_equal(light_pattern, intended_light)
+                                 and np.array_equal(temp_pattern, intended_temp)),
+                config_unchanged=(self._bundle_config() == self._reference_config),
+                sample_id=sample_id,
             )
 
-        print("✓ Test sequence complete!")
-        self._validate_success_criteria()
+        # Rotate independently chosen calibration inputs across bundles.
+        # High and low values exercise the model's clipping boundaries;
+        # they are mathematical test inputs, not physical operating limits.
+        light_levels = np.array([0, 123, 500, 1000, 5000, 100000, -100])
+        temp_levels = np.array([-40, 0, 20, 25, 40, 70, 80])
+        indices = np.arange(self.num_bundles)
+        for step in range(len(light_levels)):
+            record_sample(light_levels[(indices + step) % len(light_levels)],
+                          temp_levels[(indices + 2 * step) % len(temp_levels)])
+        # Repeated inputs expose inconsistent outputs without confusing
+        # variation in stimulus with variation in sensor output.
+        for _ in range(3):
+            record_sample(np.full(self.num_bundles, 500.0),
+                          np.full(self.num_bundles, 25.0))
 
-    def _validate_success_criteria(self):
-        """Validate that Phase 1 success criteria are met"""
-        print("\n" + "=" * 70)
-        print("PHASE 1 SUCCESS CRITERIA VALIDATION")
-        print("=" * 70)
+        for step in range(num_steps):
+            t = step / 10.0
+            light = np.clip(500 + 300 * np.sin(t + indices * 0.5)
+                            + 50 * rng.standard_normal(self.num_bundles), 0, 1000)
+            temp = 20 + light / 500 + rng.standard_normal(self.num_bundles) * 0.5
+            record_sample(light, temp)
+        return self._validate_success_criteria()
 
-        # Criterion 1: Light → Voltage conversion
-        light_voltage_corr = np.corrcoef(self.history.get('light'), self.history.get('voltage'))[0, 1]
-        criterion_1 = light_voltage_corr > 0.8
-        print(f"✓ Bundle converts light → voltage (corr: {light_voltage_corr:.3f}): {'PASS' if criterion_1 else 'FAIL'}")
+    def _validate_success_criteria(self) -> bool:
+        """Fail closed for incomplete, non-finite or mismatched observations."""
+        n = len(self.history)
+        shape = (n, self.num_bundles)
+        fields = ('external_light', 'external_temp', 'light_voltages',
+                  'temp_voltages', 'adc_pairs', 'captured_light', 'reported_temp')
+        try:
+            light, temp, lv, tv, adc, captured, reported = (
+                np.asarray(self.history.get(name), dtype=float) for name in fields
+            )
+            inputs_ok = np.asarray(self.history.get('input_unchanged'), dtype=bool)
+            config_ok = np.asarray(self.history.get('config_unchanged'), dtype=bool)
+            sample_ids = np.asarray(self.history.get('sample_id'))
+            summaries = tuple(np.asarray(self.history.get(name), dtype=float)
+                              for name in ('light', 'temp', 'voltage', 'adc_values'))
+            valid = (n == self._expected_samples == len(self._intended_samples) and n >= 11
+                     and len(self._reference_config) == self.num_bundles
+                     and all(len(self.history.get(field)) == n for field in self.history.fields)
+                     and all(a.shape == shape for a in (light, temp, lv, tv, captured, reported))
+                     and adc.shape == (*shape, 2)
+                     and inputs_ok.shape == config_ok.shape == sample_ids.shape == (n,)
+                     and all(a.shape == (n,) and np.isfinite(a).all() for a in summaries)
+                     and all(np.isfinite(a).all() for a in
+                             (light, temp, lv, tv, adc, captured, reported)))
+        except (ValueError, TypeError):
+            valid = False
 
-        # Criterion 2: Warmth detection
-        light_temp_corr = np.corrcoef(self.history.get('light'), self.history.get('temp'))[0, 1]
-        criterion_2 = light_temp_corr > 0.6
-        print(f"✓ Warmth from light detected (corr: {light_temp_corr:.3f}): {'PASS' if criterion_2 else 'FAIL'}")
+        if not valid:
+            print("FAIL: incomplete, invalid or non-finite sample history")
+            print("OVERALL: VALIDATION FAILED")
+            return False
 
-        # Criterion 3: Signal quality (low noise)
-        voltage_std = np.std(self.history.get('voltage'))
-        criterion_3 = voltage_std < 1.0  # Should be relatively stable
-        print(f"✓ Signals clean for ADC (std: {voltage_std:.3f}V): {'PASS' if criterion_3 else 'FAIL'}")
+        # Reference model based on original inputs, not sensor-reported state
+        # or calls to the implementations under test. Captured light is
+        # incident light * diode count / strand count; 1000 captured lux -> 5V.
+        # Temperature is 2.5V at 20C with 0.05V/C slope, clipped at 0 and 5V.
+        ratio = np.array([diodes / strands for _, strands, diodes, *_ in self._reference_config])
+        expected_input_light, expected_input_temp = (
+            np.stack(channel) for channel in zip(*self._intended_samples)
+        )
+        expected_capture = expected_input_light * ratio
+        expected_light = np.clip(expected_capture * 0.005, 0.0, 5.0)
+        expected_temp = np.clip(1.5 + 0.05 * expected_input_temp, 0.0, 5.0)
 
-        all_pass = criterion_1 and criterion_2 and criterion_3
-        print("\n" + "=" * 70)
-        print(f"OVERALL: {'✓ PHASE 1 COMPLETE' if all_pass else '✗ VALIDATION FAILED'}")
-        print("=" * 70)
+        actual_volts = np.stack((lv, tv), axis=-1)
+        expected_volts = np.stack((expected_light, expected_temp), axis=-1)
+        # Derive expected integer ADCs from the independently computed ideal
+        # voltage. One code of tolerance accommodates floating-point truncation
+        # at exact bin boundaries; it does not permit wrong gain or offsets.
+        expected_adc = np.floor(expected_volts * 4095 / 5.0)
+        checks = {
+            'Sample sequence complete and ordered': np.array_equal(sample_ids, np.arange(n)),
+            'Recorded stimuli match independent ledger': np.array_equal(light, expected_input_light)
+                and np.array_equal(temp, expected_input_temp),
+            'Plot summaries match recorded channels': all(
+                np.allclose(summary, np.mean(channel, axis=1), rtol=0, atol=1e-9)
+                for summary, channel in zip(summaries, (captured, reported, lv, adc[:, :, 0]))
+            ),
+            'Requested stimuli unchanged': np.all(inputs_ok),
+            'Bundle configuration unchanged': np.all(config_ok)
+                and self._bundle_config() == self._reference_config,
+            'Captured light state (all bundles)': np.allclose(captured, expected_capture, rtol=0, atol=1e-9),
+            'Temperature state (all bundles)': np.allclose(reported, expected_input_temp, rtol=0, atol=1e-9),
+            'Light voltage (all bundles)': np.allclose(lv, expected_light, rtol=0, atol=1e-9),
+            'Temperature voltage (all bundles)': np.allclose(tv, expected_temp, rtol=0, atol=1e-9),
+            'Voltage bounds': np.all((actual_volts >= 0) & (actual_volts <= 5)),
+            'ADC integer and bounds': np.all((adc == np.floor(adc)) & (adc >= 0) & (adc <= 4095)),
+            'ADC codes (both channels)': np.all(np.abs(adc - expected_adc) <= 1),
+            'ADC zero and full-scale codes': np.all(adc[expected_volts == 0] == 0)
+                and np.all(adc[expected_volts == 5] == 4095),
+        }
+        for name, passed in checks.items():
+            print(f"{'PASS' if passed else 'FAIL'}: {name}")
+        print(f"Max voltage residual: {np.max(np.abs(actual_volts - expected_volts)):.9g} V")
+        print(f"Max ADC residual: {np.max(np.abs(adc - expected_adc)):.0f} codes")
+        passed = bool(all(checks.values()))
+        print(f"OVERALL: {'PHASE 1 SIMULATION GATE PASS' if passed else 'VALIDATION FAILED'}")
+        return passed
 
     def plot_results(self):
         """Visualize optical sensing performance"""
@@ -295,13 +386,15 @@ class OpticalSensingSystem:
         ax4.grid(True, alpha=0.3)
 
         plt.tight_layout()
-        plt.savefig('/home/user/Consciousness_Env/assets/phase1_optical_sensing.png', dpi=150, bbox_inches='tight')
-        print("\nPhase 1 plot saved to: /home/user/Consciousness_Env/assets/phase1_optical_sensing.png")
+        output = Path.cwd() / 'assets' / 'phase1_optical_sensing.png'
+        output.parent.mkdir(parents=True, exist_ok=True)
+        plt.savefig(output, dpi=150, bbox_inches='tight')
+        print(f"\nPhase 1 plot saved to: {output}")
 
         return fig
 
 
-if __name__ == "__main__":
+def main() -> int:
     print("=" * 70)
     print("PHASE 1: OPTICAL SENSING FOUNDATION")
     print("(Refactored to use core.HistoryTracker)")
@@ -318,10 +411,16 @@ if __name__ == "__main__":
     system = OpticalSensingSystem(num_bundles=6, strands_per_bundle=15)
 
     # Run test
-    system.run_test_sequence(num_steps=100)
+    if not system.run_test_sequence(num_steps=100):
+        return 1
 
     # Visualize
     print("\nGenerating visualization...")
     system.plot_results()
 
-    print("\n✓ Phase 1 complete!")
+    print("\n✓ Phase 1 simulation gate passed (hardware unverified).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
